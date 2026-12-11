@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Validates a nitpick review report draft against the report format. See --help.
+set -uo pipefail
+
+# resolve our own symlink (installed as ~/.local/bin/ai-review-check) before portable.sh is available
+src="${BASH_SOURCE[0]}"
+while [[ -L "$src" ]]; do
+  link="$(readlink "$src")"
+  case "$link" in
+    /*) src="$link" ;;
+    *) src="$(dirname "$src")/$link" ;;
+  esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$src")" && pwd -P)"
+# shellcheck source=../lib/portable.sh
+source "$SCRIPT_DIR/../lib/portable.sh"
+# shellcheck source=../lib/review-format.sh
+source "$(resolve_path "$SCRIPT_DIR/../lib")/review-format.sh"
+
+usage() {
+  cat <<'EOF'
+usage: ai-review-check [--scope <scope>] [<report-file> | -]      (stdin when no file or '-')
+
+Checks a nitpick review report against the format in ai/skills/nitpick/SKILL.md.
+  --scope <scope>   the scope the caller asked for, as a list of items:
+                    standard | pass-1 | pass-2 | pass-3 | stack | pass-4 | §N | security | prove
+                    e.g. 'standard, security' or '§4, security, pass-4, prove'; `prove (original scope: <scope>)`
+                    follows <scope>. Default: the 'ran …' items of the report's own Scope line.
+                    Limit: without --scope the check trusts the report's own claim, so a report that ran less than
+                    was asked passes (e.g. APPROVED after a partial run); pass --scope to catch that.
+
+Output: `OK`, or one `FAIL <rule>: <detail>` line per violation. Rules: heading, preamble (text before the heading), scope-line, scope-stack,
+critical-proven, candidate-section, jvm-rule-without-stack, verdict-scope (APPROVED needs scope standard, alone
+or with security), verdict-critical (CHANGES_REQUESTED needs a PROVEN Critical), verdict-single.
+Exit: 0 ok, 1 violations, 2 usage or unreadable input.
+EOF
+}
+
+die_usage() {
+  echo "ai-review-check: $1" >&2
+  usage >&2
+  exit 2
+}
+
+scope_arg=""
+file=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h | --help) usage; exit 0 ;;
+    --scope)
+      [[ $# -ge 2 ]] || die_usage "--scope needs a value"
+      scope_arg="$2"
+      shift 2
+      ;;
+    -)
+      [[ -z "$file" ]] || die_usage "only one report file is accepted"
+      file="-"
+      shift
+      ;;
+    -*) die_usage "unknown option: $1" ;;
+    *)
+      [[ -z "$file" ]] || die_usage "only one report file is accepted"
+      file="$1"
+      shift
+      ;;
+  esac
+done
+
+if [[ -n "$scope_arg" ]]; then
+  if bad_item="$(rf_scope_invalid_item "$scope_arg")"; then
+    echo "ai-review-check: invalid --scope item '$bad_item' (standard | pass-1 | pass-2 | pass-3 | stack | pass-4 | §N | security | prove)" >&2
+    exit 2
+  fi
+fi
+
+if [[ -n "$file" && "$file" != "-" ]]; then
+  if [[ ! -f "$file" || ! -r "$file" ]]; then
+    echo "ai-review-check: cannot read report file: $file" >&2
+    exit 2
+  fi
+fi
+
+if [[ -n "$scope_arg" ]]; then
+  rf_check --scope "$scope_arg" "${file:--}"
+else
+  rf_check "${file:--}"
+fi

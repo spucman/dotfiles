@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Detects the tech stacks (jvm, node, go, rust) of a set of files. See --help.
+set -uo pipefail
+
+# resolve our own symlink (installed as ~/.local/bin/ai-stack) before portable.sh is available
+src="${BASH_SOURCE[0]}"
+while [[ -L "$src" ]]; do
+  link="$(readlink "$src")"
+  case "$link" in
+    /*) src="$link" ;;
+    *) src="$(dirname "$src")/$link" ;;
+  esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$src")" && pwd -P)"
+# shellcheck source=../lib/portable.sh
+source "$SCRIPT_DIR/../lib/portable.sh"
+
+# The router table: id TAB build files TAB source extensions. The one source of truth; `--table` prints it.
+TAB=$'\t'
+TABLE="jvm${TAB}pom.xml,build.gradle,build.gradle.kts,settings.gradle,settings.gradle.kts${TAB}.java,.kt,.kts,.groovy
+node${TAB}package.json${TAB}.ts,.tsx,.js,.jsx,.mjs,.cjs,.mts,.cts
+go${TAB}go.mod${TAB}.go
+rust${TAB}Cargo.toml${TAB}.rs"
+
+usage() {
+  cat <<'EOF'
+usage: ai-stack --base <rev> | --files <path>... | --table      (paths on stdin when no option is given)
+
+Detects the stacks a set of changed files belongs to. A file matches a stack when it is one of its build files or has
+one of its source extensions AND a build file of the stack exists in its directory or a parent (up to the repo root).
+
+Inputs:
+  --base <rev>     files changed vs <rev>: committed diff (from the merge-base with HEAD), worktree and untracked
+  --files <p>...   the paths that follow (relative to the current directory; need not exist, e.g. deleted files)
+  (stdin)          one path per line
+  --table          print the router table and exit: id TAB build files (comma list) TAB extensions (comma list)
+
+Output, one line per detected stack and nearest build file, in table order:
+  <id> TAB <nearest build file>      path relative to the repo root; nearest = walking up from the matched file
+Only with --files, each stack line is followed by its matched files, one per line, indented by two spaces.
+`none` is printed when nothing matches. A `.kts` file counts as jvm only below a Gradle build file.
+Names containing a newline are not supported. Exit: 0 ok, 1 git error, 2 usage.
+EOF
+}
+
+die_usage() {
+  usage >&2
+  exit 2
+}
+
+# nearest_build <rel> <builds>: prints the nearest listed build file at or above rel's directory (root-relative)
+nearest_build() {
+  local rel="$1" builds="$2" dir bf
+  local -a list
+
+  IFS=, read -r -a list <<<"$builds"
+  case "$rel" in
+    */*) dir="${rel%/*}" ;;
+    *) dir="" ;;
+  esac
+  while :; do
+    for bf in "${list[@]}"; do
+      if [[ -f "$ROOT${dir:+/$dir}/$bf" ]]; then
+        echo "${dir:+$dir/}$bf"
+        return 0
+      fi
+    done
+    [[ -n "$dir" ]] || return 1
+    case "$dir" in
+      */*) dir="${dir%/*}" ;;
+      *) dir="" ;;
+    esac
+  done
+}
+
+# detect <rel>: sets DET_ID and DET_BUILD for the first matching stack; returns 1 when none matches
+detect() {
+  local rel="$1" base ext id builds exts cand
+
+  base="${rel##*/}"
+  ext=""
+  case "$base" in
+    ?*.*) ext=".${base##*.}" ;;
+  esac
+  while IFS=$'\t' read -r id builds exts; do
+    if [[ ",$builds," == *",$base,"* ]]; then
+      DET_ID="$id"
+      DET_BUILD="$rel"
+      return 0
+    fi
+    [[ -n "$ext" && ",$exts," == *",$ext,"* ]] || continue
+    cand="$builds"
+    if [[ "$id" == "jvm" && "$ext" == ".kts" ]]; then
+      cand="build.gradle,build.gradle.kts,settings.gradle,settings.gradle.kts"
+    fi
+    if DET_BUILD="$(nearest_build "$rel" "$cand")"; then
+      DET_ID="$id"
+      return 0
+    fi
+  done <<<"$TABLE"
+  return 1
+}
+
+# to_rel <path>: path relative to the repo root, no leading ./ (the cwd may be a subdirectory of the root)
+to_rel() {
+  local p="$1"
+
+  p="${p#./}"
+  [[ -z "$PREFIX" ]] || p="$PREFIX/$p"
+  echo "$p"
+}
+
+# changed_files <rev>: changed vs rev (from the merge-base with HEAD), worktree and untracked; cwd is the repo root
+changed_files() {
+  local mb
+
+  mb="$(git merge-base "$1" HEAD 2>/dev/null)" || mb="$1"
+  git -c core.quotepath=off diff --name-only -M "$mb" -- || return 1
+  git -c core.quotepath=off ls-files --others --exclude-standard
+}
+
+MODE=""
+BASE=""
+PATHS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --table)
+      MODE="table"
+      shift
+      ;;
+    --base)
+      [[ $# -ge 2 && -z "$MODE" ]] || die_usage
+      MODE="base"
+      BASE="$2"
+      shift 2
+      ;;
+    --files)
+      [[ $# -ge 2 && -z "$MODE" ]] || die_usage
+      MODE="files"
+      shift
+      PATHS=("$@")
+      break
+      ;;
+    *) die_usage ;;
+  esac
+done
+
+if [[ "$MODE" == "table" ]]; then
+  echo "$TABLE"
+  exit 0
+fi
+if [[ -z "$MODE" ]]; then
+  [[ ! -t 0 ]] || die_usage
+  MODE="stdin"
+fi
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || ROOT="$PWD"
+ROOT="$(cd -P "$ROOT" && pwd -P)"
+PREFIX=""
+if [[ "$MODE" == "base" ]]; then
+  git rev-parse --verify -q "$BASE^{commit}" >/dev/null || {
+    echo "ai-stack: unknown revision: $BASE" >&2
+    exit 1
+  }
+  cd "$ROOT" || exit 1
+  LIST="$(changed_files "$BASE")" || {
+    echo "ai-stack: git diff failed" >&2
+    exit 1
+  }
+  while IFS= read -r f; do
+    [[ -z "$f" ]] || PATHS+=("$f")
+  done <<<"$LIST"
+elif [[ "$MODE" == "stdin" ]]; then
+  while IFS= read -r f || [[ -n "$f" ]]; do
+    [[ -z "$f" ]] || PATHS+=("$f")
+  done
+fi
+CWD="$(pwd -P)"
+if [[ "$MODE" != "base" ]]; then
+  case "$CWD" in
+    "$ROOT"/*) PREFIX="${CWD#"$ROOT"/}" ;;
+  esac
+fi
+
+# one record per matched file: id TAB build file TAB path as given
+RECS=""
+for f in ${PATHS[@]+"${PATHS[@]}"}; do
+  if detect "$(to_rel "$f")"; then
+    RECS="$RECS$DET_ID$TAB$DET_BUILD$TAB$f
+"
+  fi
+done
+
+if [[ -z "$RECS" ]]; then
+  echo "none"
+  exit 0
+fi
+# matched build files of one stack, in order of first appearance
+builds_of() { # <id>
+  printf '%s' "$RECS" | AI_ID="$1" awk -F'\t' 'BEGIN { id = ENVIRON["AI_ID"] } $1 == id && !seen[$2]++ { print $2 }'
+}
+
+files_of() { # <id> <build file>
+  printf '%s' "$RECS" | AI_ID="$1" AI_B="$2" awk -F'\t' \
+    'BEGIN { id = ENVIRON["AI_ID"]; b = ENVIRON["AI_B"] } $1 == id && $2 == b { print "  " $3 }'
+}
+
+while IFS=$'\t' read -r id _; do
+  BUILDS="$(builds_of "$id")"
+  [[ -n "$BUILDS" ]] || continue
+  while IFS= read -r b; do
+    printf '%s\t%s\n' "$id" "$b"
+    if [[ "$MODE" == "files" ]]; then files_of "$id" "$b"; fi
+  done <<<"$BUILDS"
+done <<<"$TABLE"

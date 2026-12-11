@@ -1,0 +1,13 @@
+{
+  "$schema": "https://opencode.ai/v2/cli.json",
+  "theme": {
+    "name": "rosepine"
+  },
+  "diffs": {
+    "view": "auto"
+  },
+  "tabs": {
+    "mode": "off"
+  },
+  "plugins": ["./herdr-opencode"]
+}

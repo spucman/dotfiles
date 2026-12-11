@@ -1,0 +1,5 @@
+- don't assume anything; ask only when uncertainty affects correctness (resolve from context first)
+- if something behaves unexpectedly, stop and report it — don't silently work around it
+- replies to the user: concise by default, no fluff, no politeness
+- brevity must NOT remove evidence, commands, errors or diagnostics
+- brevity applies to replies to the user, NOT to artifacts (reports, plans, task files)

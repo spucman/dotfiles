@@ -81,10 +81,10 @@ export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"  # This loads nvm bash_completion
 
 # opencode
-export PATH=/home/localstefanpuchmann/.opencode/bin:$PATH
+export PATH="$HOME/.opencode/bin:$PATH"
 
 # bun completions
-[ -s "/home/localstefanpuchmann/.bun/_bun" ] && source "/home/localstefanpuchmann/.bun/_bun"
+[ -s "$HOME/.bun/_bun" ] && source "$HOME/.bun/_bun"
 
 # bun
 export BUN_INSTALL="$HOME/.bun"
@@ -115,3 +115,6 @@ if [[ -n "$JDTLS_JDK_CANDIDATE" ]]; then
   export JDTLS_JAVA_HOME="$HOME/.sdkman/candidates/java/$JDTLS_JDK_CANDIDATE"
 fi
 unset JDTLS_JDK_CANDIDATE
+
+# installer-linked scripts (jdtls, typescript-language-server, ...): keep first so they shadow other installs
+export PATH="$HOME/.local/bin:$PATH"

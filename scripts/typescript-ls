@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Wrapper for Claude Code's typescript-lsp plugin (it runs `typescript-language-server --stdio`).
+# Runs TS 7 native LSP instead (typescript-language-server can't drive TS 7: no tsserver.js).
+# Ignores plugin args. Override binary with TSGO_BIN.
+set -euo pipefail
+
+# Inlined copy of resolve_path from ai/lib/portable.sh (BSD readlink has no -f): this script runs
+# through a symlink in ~/.local/bin and must not depend on locating the repo checkout.
+resolve_path() {
+  local p="$1" dir link hops=0
+
+  while [[ -L "$p" ]]; do
+    hops=$((hops + 1))
+    if [[ $hops -gt 40 ]]; then
+      echo "resolve_path: too many symlink levels: $1" >&2
+      return 1
+    fi
+    link="$(readlink "$p")"
+    case "$link" in
+      /*) p="$link" ;;
+      *) p="$(dirname "$p")/$link" ;;
+    esac
+  done
+
+  if ! dir="$(cd -P "$(dirname "$p")" 2>/dev/null && pwd -P)"; then
+    echo "resolve_path: no such directory for: $1" >&2
+    return 1
+  fi
+  printf '%s/%s\n' "${dir%/}" "$(basename "$p")"
+}
+
+if [[ -z "${TSGO_BIN:-}" ]]; then
+  TSC_PATH="$(command -v tsc || true)"
+  if [[ -z "$TSC_PATH" ]]; then
+    echo "typescript-ls: tsc not found on PATH (install typescript 7 or set TSGO_BIN)" >&2
+    exit 1
+  fi
+  TSC="$(resolve_path "$TSC_PATH")"   # <pkg>/bin/tsc
+  PKG="$(dirname "$(dirname "$TSC")")"
+  TSGO_BIN="$(node -e 'const m=require(process.argv[1]+"/lib/getExePath.js");console.log((m.default||m)())' "$PKG")"
+fi
+exec "$TSGO_BIN" --lsp --stdio

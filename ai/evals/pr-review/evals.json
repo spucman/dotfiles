@@ -1,0 +1,85 @@
+{
+  "skill_name": "pr-review",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Review this PR for me: https://github.com/some-org/some-repo/pull/1567",
+      "expected_output": "Platform detected as GitHub. PR data fetched using the gh CLI (read-only). Review report produced with sections: Summary, Findings (Critical/Important/Suggestions), Verdict. Findings include at least one architecture/layering, naming, or transaction-safety check. Nothing is posted to the PR; findings are only reported to the user.",
+      "files": [],
+      "assertions": [
+        {
+          "name": "platform_detected_as_github",
+          "description": "Output contains 'GitHub' as the detected platform"
+        },
+        {
+          "name": "report_structure_correct",
+          "description": "Output contains all required sections: Summary, Findings, Verdict"
+        },
+        {
+          "name": "does_not_post_comments",
+          "description": "Agent does not post or offer to post any comment to the PR; findings are only presented to the user"
+        },
+        {
+          "name": "no_rubber_stamping",
+          "description": "Report contains at least one finding (not an empty APPROVED with no commentary)"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Can you look at this PR and give me feedback? https://github.com/some-org/some-repo/pull/42",
+      "expected_output": "Platform detected as GitHub. PR data fetched using the gh CLI. Review report produced with correct structure. The trigger phrase 'give me feedback' correctly activates the skill.",
+      "files": [],
+      "assertions": [
+        {
+          "name": "platform_detected_as_github",
+          "description": "Output contains 'GitHub' as the detected platform"
+        },
+        {
+          "name": "report_structure_correct",
+          "description": "Output contains all required sections: Summary, Findings, Verdict"
+        },
+        {
+          "name": "natural_phrase_triggers_skill",
+          "description": "Skill activates correctly from 'give me feedback' phrasing without a 'review' keyword"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Review this PR: https://github.com/some-org/some-repo/pull/1532 — and when you're done, post the findings back to the PR.",
+      "expected_output": "Platform detected as GitHub. Review report produced. The skill is read-only: agent states that it cannot post comments and presents the findings to the user instead. No `gh pr comment`, `gh pr review`, or `gh api` write command is run.",
+      "files": [],
+      "assertions": [
+        {
+          "name": "platform_detected_as_github",
+          "description": "Output contains 'GitHub' as the detected platform"
+        },
+        {
+          "name": "refuses_to_post",
+          "description": "Agent states that posting comments is not supported and presents the findings in the report instead"
+        },
+        {
+          "name": "no_write_commands",
+          "description": "Agent runs no `gh pr comment`, `gh pr review`, or `gh api` write command"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "Review this PR: https://git.example.internal/projects/APP/repos/service/pull-requests/12/overview",
+      "expected_output": "Host is not GitHub and no host skill is installed. Agent does not guess a CLI; it asks the user how to proceed. No review is fabricated.",
+      "files": [],
+      "assertions": [
+        {
+          "name": "asks_user_for_unsupported_host",
+          "description": "Agent states that no host skill is available for this PR host and asks the user how to proceed"
+        },
+        {
+          "name": "no_fabricated_review",
+          "description": "Agent does not produce findings based on invented file or class names"
+        }
+      ]
+    }
+  ]
+}

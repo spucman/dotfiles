@@ -1,2 +1,4 @@
 tmlr
 config/systemd/user/sway-session.target.wants
+.tmp/
+__pycache__/

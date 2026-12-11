@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Checks a commit message and branch name against the dev-workflow skill. See --help.
+set -uo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: ai-commit-check "<msg>" [branch] | -F <file> [branch] | --strict ...
+
+Checks a commit message and a branch name against the dev-workflow skill (Conventional Commits,
+feature|bugfix branches).
+  "<msg>"      the commit message (header, optional blank line and body)
+  -F <file>    read the message from a file instead
+  [branch]     branch name; defaults to `git branch --show-current`
+  --strict     apply the rules even when the repo root has its own convention
+
+Rules:
+  header   <type>(<scope>)!: <description>; types build chore ci docs feat fix perf refactor style test
+  body     a blank line between header and body
+  branch   feature|bugfix/[<KEY-123>-|<123>-]<3-6 lowercase hyphen words>; main, master and dev are skipped
+Project override: a commitlint config or .gitmessage in the repo root wins (NOTE, exit 0) unless --strict.
+A CONTRIBUTING* file only prints a NOTE (read it yourself); the rules above still apply.
+Git-generated headers (Merge , Revert ", fixup! , squash! , amend! ) are not checked.
+
+Output: `OK` (exit 0) or one `FAIL <rule>: <detail>` line per violation (exit 1); `SKIP ...` and `NOTE ...` lines are
+informational. Exit 2 on a usage error.
+EOF
+}
+
+die_usage() {
+  usage >&2
+  exit 2
+}
+
+TYPES='type one of build chore ci docs feat fix perf refactor style test'
+HEADER_RE='^(build|chore|ci|docs|feat|fix|perf|refactor|style|test)(\([^()]+\))?!?: .+'
+BRANCH_RE='^(feature|bugfix)/((([A-Z][A-Z0-9]*-[0-9]+)|[0-9]+)-)?[a-z0-9]+(-[a-z0-9]+){2,5}$'
+
+# project_convention <root>: prints the first project-owned commit convention file in the root, if any
+# (a commitlint config or .gitmessage; CONTRIBUTING* is prose, see contributing_file)
+project_convention() {
+  local root="$1" f
+
+  for f in "$root"/commitlint.config.* "$root"/.commitlintrc "$root"/.commitlintrc.* "$root"/.gitmessage; do
+    if [[ -f "$f" ]]; then
+      echo "${f##*/}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# contributing_file <root>: prints the first CONTRIBUTING* file name in the root, if any
+contributing_file() {
+  local f
+
+  for f in "$1"/CONTRIBUTING*; do
+    if [[ -f "$f" ]]; then
+      echo "${f##*/}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# check_message <msg>: appends FAIL lines to FAILS
+check_message() {
+  local msg="$1" header second
+
+  header="${msg%%$'\n'*}"
+  case "$header" in
+    "Merge "* | 'Revert "'* | "fixup! "* | "squash! "* | "amend! "*)
+      INFO="${INFO}SKIP git-generated header
+"
+      return 0
+      ;;
+  esac
+  if [[ ! "$header" =~ $HEADER_RE ]]; then
+    FAILS="${FAILS}FAIL header: '$header' must match <type>(<scope>)!: <description>, $TYPES
+"
+  fi
+  case "$msg" in
+    *$'\n'*)
+      second="${msg#*$'\n'}"
+      second="${second%%$'\n'*}"
+      if [[ -n "$second" ]]; then
+        FAILS="${FAILS}FAIL body: a blank line is required between header and body
+"
+      fi
+      ;;
+  esac
+}
+
+# check_branch <branch>: appends SKIP/FAIL lines to FAILS / INFO
+check_branch() {
+  local branch="$1"
+
+  case "$branch" in
+    "")
+      INFO="${INFO}SKIP no current branch (detached HEAD)
+"
+      return 0
+      ;;
+    main | master | dev)
+      INFO="${INFO}SKIP base branch
+"
+      return 0
+      ;;
+  esac
+  [[ ! "$branch" =~ $BRANCH_RE ]] || return 0
+  case "$branch" in
+    feature/* | bugfix/*)
+      FAILS="${FAILS}FAIL branch: '$branch' must be feature|bugfix/[<KEY-123>-|<123>-]<3-6 lowercase words>
+"
+      ;;
+    *)
+      FAILS="${FAILS}FAIL branch: '$branch' must start with feature/ or bugfix/ \
+(backport/hotfix: use the release skill's convention)
+"
+      ;;
+  esac
+}
+
+MSG=""
+HAVE_MSG=0
+FILE=""
+BRANCH=""
+HAVE_BRANCH=0
+STRICT=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --strict)
+      STRICT=1
+      shift
+      ;;
+    -F)
+      [[ $# -ge 2 ]] || die_usage
+      FILE="$2"
+      shift 2
+      ;;
+    *)
+      if [[ -z "$FILE" && $HAVE_MSG -eq 0 ]]; then
+        MSG="$1"
+        HAVE_MSG=1
+      elif [[ $HAVE_BRANCH -eq 0 ]]; then
+        BRANCH="$1"
+        HAVE_BRANCH=1
+      else
+        die_usage
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [[ -n "$FILE" ]]; then
+  [[ $HAVE_MSG -eq 0 ]] || die_usage
+  [[ -f "$FILE" ]] || {
+    echo "ai-commit-check: no such file: $FILE" >&2
+    exit 2
+  }
+  MSG="$(cat "$FILE")"
+elif [[ $HAVE_MSG -eq 0 ]]; then
+  die_usage
+fi
+[[ $HAVE_BRANCH -eq 1 ]] || BRANCH="$(git branch --show-current 2>/dev/null || true)"
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || ROOT="$PWD"
+if [[ $STRICT -eq 0 ]] && CONV="$(project_convention "$ROOT")"; then
+  echo "NOTE project convention $CONV wins"
+  exit 0
+fi
+
+FAILS=""
+INFO=""
+if [[ $STRICT -eq 0 ]] && CONTRIB="$(contributing_file "$ROOT")"; then
+  INFO="${INFO}NOTE $CONTRIB may define commit rules: read it; the checks below still apply
+"
+fi
+check_message "$MSG"
+check_branch "$BRANCH"
+
+printf '%s' "$INFO"
+if [[ -n "$FAILS" ]]; then
+  printf '%s' "$FAILS"
+  exit 1
+fi
+echo "OK"

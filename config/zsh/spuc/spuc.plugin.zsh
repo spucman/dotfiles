@@ -3,8 +3,10 @@ ff () { /usr/bin/find . -iname "$@" ; }
 
 alias upHosts='python3 updateHostsFile.py -b -r --extensions adware malware fakenews'
 alias spuc='cd ~/_dev/spucman/'
+alias get_idf='. $HOME/.espressif/v6.1/esp-idf/export.sh'
 
 export FZF_DEFAULT_COMMAND='rg --files --no-ignore --hidden --follow --glob "!.git/*"'
+
 
 # power completion / abbreviation expansion / buffer expansion
 # see http://zshwiki.org/home/examples/zleiab for details

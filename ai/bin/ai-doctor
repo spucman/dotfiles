@@ -1,0 +1,394 @@
+#!/usr/bin/env bash
+# Checks that the installed AI setup in $HOME matches this repo: tools, links, hooks, settings, PATH.
+# Prints one line per check: `OK|WARN|FAIL|SKIP <check> <detail>`; exits 1 if any check is FAIL.
+# Usage: ai-doctor [--harness claude|opencode|both]   (default both; HOME is respected, so a sandbox HOME works)
+set -uo pipefail
+
+# resolve our own symlink (installed as ~/.local/bin/ai-doctor) before portable.sh is available
+src="${BASH_SOURCE[0]}"
+while [[ -L "$src" ]]; do
+  link="$(readlink "$src")"
+  case "$link" in
+    /*) src="$link" ;;
+    *) src="$(dirname "$src")/$link" ;;
+  esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$src")" && pwd -P)"
+# shellcheck source=../lib/portable.sh
+source "$SCRIPT_DIR/../lib/portable.sh"
+# shellcheck source=../lib/jsonc.sh
+source "$SCRIPT_DIR/../lib/jsonc.sh"
+REPO="$(resolve_path "$SCRIPT_DIR/../..")"
+
+HARNESS="both"
+FAILS=0
+SET_CHECK=""
+SET_BAD=0
+SET_COUNT=0
+CLAUDE_DIR="$HOME/.claude"
+OPENCODE_DIR="$HOME/.config/opencode"
+SETTINGS="$CLAUDE_DIR/settings.json"
+JQ_OK=0
+
+usage() {
+  echo "usage: $(basename "$0") [--harness claude|opencode|both]" >&2
+  exit 2
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --harness)
+      [[ $# -ge 2 ]] || usage
+      HARNESS="$2"
+      shift 2
+      ;;
+    *) usage ;;
+  esac
+done
+case "$HARNESS" in
+  claude | opencode | both) ;;
+  *) usage ;;
+esac
+
+# emit <OK|WARN|FAIL|SKIP> <check> <detail>
+emit() {
+  [[ "$1" != "FAIL" ]] || FAILS=$((FAILS + 1))
+  echo "$1 $2 $3"
+}
+
+want() { # claude|opencode: is this harness selected?
+  [[ "$HARNESS" == "both" || "$HARNESS" == "$1" ]]
+}
+
+# --- link sets: begin_set <check>, set_link <src> <dst>..., end_set; one FAIL line per bad link, else one OK line ---
+
+begin_set() {
+  SET_CHECK="$1"
+  SET_BAD=0
+  SET_COUNT=0
+}
+
+set_link() {
+  local src="$1" dst="$2"
+
+  SET_COUNT=$((SET_COUNT + 1))
+  if [[ ! -e "$dst" ]]; then
+    SET_BAD=$((SET_BAD + 1))
+    emit FAIL "$SET_CHECK" "missing link $dst (run the installer)"
+  elif [[ ! "$dst" -ef "$src" ]]; then
+    SET_BAD=$((SET_BAD + 1))
+    emit FAIL "$SET_CHECK" "$dst does not point to $src"
+  fi
+}
+
+end_set() {
+  [[ $SET_BAD -gt 0 ]] || emit OK "$SET_CHECK" "$SET_COUNT linked"
+}
+
+# --- tools and PATH ---
+
+check_tool() { # <name> <FAIL|WARN> <missing detail>
+  if command -v "$1" >/dev/null 2>&1; then
+    emit OK "tool-$1" "found"
+  else
+    emit "$2" "tool-$1" "$3"
+  fi
+}
+
+check_tools() {
+  check_tool jq FAIL "required (hooks and this doctor need it)"
+  check_tool git FAIL "required"
+  check_tool ast-grep WARN "not found (structural search skill)"
+  check_tool gh WARN "not found (PR review)"
+  check_tool python3 WARN "not found (dev only: ai/lib/lint-ai.py, ai/check.sh)"
+  command -v jq >/dev/null 2>&1 && JQ_OK=1
+  return 0
+}
+
+# first_on_path <name>: prints the first executable <name> on PATH
+first_on_path() {
+  local dir old_ifs="$IFS"
+
+  IFS=':'
+  for dir in $PATH; do
+    if [[ -n "$dir" && -f "$dir/$1" && -x "$dir/$1" ]]; then
+      IFS="$old_ifs"
+      echo "$dir/$1"
+      return 0
+    fi
+  done
+  IFS="$old_ifs"
+  return 1
+}
+
+HELPERS="ai-stack ai-changes ai-review-check ai-pipeline ai-fingerprint ai-commit-check ai-doctor"
+
+# check_helpers: each ai/bin helper must be linked into ~/.local/bin and be the first of its name on PATH
+check_helpers() {
+  local bin_dir="$HOME/.local/bin" name hit
+
+  for name in $HELPERS; do
+    if [[ ! -x "$bin_dir/$name" ]]; then
+      emit WARN "helper-$name" "$bin_dir/$name missing (run the installer; ai/bin/$name must exist)"
+    elif ! hit="$(first_on_path "$name")"; then
+      emit WARN "helper-$name" "$bin_dir/$name is not reachable on PATH"
+    elif [[ "$hit" != "$bin_dir/$name" ]]; then
+      emit WARN "helper-$name" "shadowed by $hit (expected $bin_dir/$name)"
+    else
+      emit OK "helper-$name" "on PATH via $bin_dir"
+    fi
+  done
+}
+
+check_path() {
+  local bin_dir="$HOME/.local/bin" dir old_ifs="$IFS" found=0 name hit
+
+  IFS=':'
+  for dir in $PATH; do
+    [[ "${dir%/}" != "$bin_dir" ]] || found=1
+  done
+  IFS="$old_ifs"
+  if [[ $found -eq 1 ]]; then
+    emit OK path-local-bin "$bin_dir is on PATH"
+  else
+    emit FAIL path-local-bin "$bin_dir is not on PATH"
+  fi
+
+  for name in jdtls typescript-language-server; do
+    if ! hit="$(first_on_path "$name")"; then
+      emit FAIL "path-$name" "not found on PATH (expected $bin_dir/$name)"
+    elif [[ "$hit" == "$bin_dir/$name" ]]; then
+      emit OK "path-$name" "wrapper is first on PATH"
+    else
+      emit FAIL "path-$name" "shadowed by $hit (wrapper is $bin_dir/$name)"
+    fi
+  done
+  check_helpers
+}
+
+# --- links ---
+
+link_skills() { # <check> <dest-dir> <require SKILL.md: 1|0>
+  local skill
+
+  begin_set "$1"
+  for skill in "$REPO"/ai/skills/*; do
+    [[ -d "$skill" ]] || continue
+    [[ "$3" -eq 0 || -f "$skill/SKILL.md" ]] || continue
+    set_link "$skill" "$2/${skill##*/}"
+  done
+  end_set
+}
+
+link_files() { # <check> <dest-dir> <src-dir> <glob-suffix: e.g. .md or empty for all>
+  local f
+
+  begin_set "$1"
+  for f in "$3"/*"$4"; do
+    [[ -f "$f" ]] || continue
+    set_link "$f" "$2/${f##*/}"
+  done
+  end_set
+}
+
+check_claude_links() {
+  local dir
+
+  link_skills skills-claude "$CLAUDE_DIR/skills" 1
+  begin_set config-claude
+  set_link "$REPO/config/claude/settings.json" "$SETTINGS"
+  set_link "$REPO/config/claude/CLAUDE.md" "$CLAUDE_DIR/CLAUDE.md"
+  set_link "$REPO/config/claude/statusline-command.sh" "$CLAUDE_DIR/statusline-command.sh"
+  end_set
+  begin_set hooks-linked
+  for dir in "$REPO/ai/hooks" "$REPO/config/claude/hooks"; do
+    [[ -d "$dir" ]] || continue
+    for f in "$dir"/*; do
+      [[ -f "$f" ]] && set_link "$f" "$CLAUDE_DIR/hooks/${f##*/}"
+    done
+  done
+  end_set
+}
+
+# agents-sync: ~/.claude/agents must equal what gen-claude-agents.sh would generate; one FAIL line per difference
+check_claude_agents() {
+  local gen="$REPO/ai/lib/gen-claude-agents.sh" out line rc=0 bad=0
+  local hint="re-run ai/install-claude-code.sh"
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    emit SKIP agents-sync "python3 missing (the agent generator needs it)"
+    return 0
+  fi
+  out="$(bash "$gen" --check "$REPO/ai/agents" "$CLAUDE_DIR/agents" 2>&1)" || rc=$?
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    bad=$((bad + 1))
+    emit FAIL agents-sync "$line ($hint)"
+  done <<<"$out"
+  if [[ $rc -ne 0 && $bad -eq 0 ]]; then
+    emit FAIL agents-sync "generator failed with exit $rc ($hint)"
+  elif [[ $bad -eq 0 ]]; then
+    emit OK agents-sync "generated agents match ai/agents"
+  fi
+}
+
+# a generated agent whose frontmatter hook points at a missing/non-executable guard has no write scope: FAIL
+check_agent_write_guard() {
+  local guard="$CLAUDE_DIR/hooks/agent-write-guard.sh" level=WARN
+
+  if grep -qs 'agent-write-guard\.sh' "$CLAUDE_DIR"/agents/*.md; then
+    level=FAIL
+  fi
+  if [[ ! -e "$guard" ]]; then
+    emit "$level" agent-write-guard "$guard missing (read-only Claude agents lose their write scope; run the installer)"
+  elif [[ ! -x "$guard" ]]; then
+    emit "$level" agent-write-guard "$guard is not executable (agents that use it lose their write scope)"
+  else
+    emit OK agent-write-guard "$guard installed"
+  fi
+}
+
+check_opencode_links() {
+  link_skills skills-opencode "$OPENCODE_DIR/skills" 0
+  link_files agents-opencode "$OPENCODE_DIR/agents" "$REPO/ai/agents" ""
+  link_files rules-opencode "$OPENCODE_DIR/rules" "$REPO/ai/rules" ".md"
+  begin_set config-opencode
+  set_link "$REPO/config/opencode/opencode.jsonc" "$OPENCODE_DIR/opencode.jsonc"
+  set_link "$REPO/config/opencode/cli.json" "$OPENCODE_DIR/cli.json"
+  end_set
+}
+
+check_shared_links() {
+  if [[ -e "$HOME/.config/ai/review-rules.md" ]]; then
+    emit OK review-rules "$HOME/.config/ai/review-rules.md present"
+  else
+    emit WARN review-rules "$HOME/.config/ai/review-rules.md not found; symlink it to your rules file, nitpick Pass 4 skips global rules without it"
+  fi
+}
+
+# check_dangling <check> <dir>...: dangling symlinks directly in each dir
+check_dangling() {
+  local check="$1" dir p bad=0
+  shift
+
+  for dir in "$@"; do
+    for p in "$dir"/*; do
+      if [[ -L "$p" && ! -e "$p" ]]; then
+        bad=$((bad + 1))
+        emit FAIL "$check" "dangling link $p -> $(readlink "$p")"
+      fi
+    done
+  done
+  [[ $bad -gt 0 ]] || emit OK "$check" "no dangling links"
+}
+
+# --- Claude Code settings and hooks ---
+
+check_hooks_executable() {
+  local f bad=0
+
+  for f in "$CLAUDE_DIR"/hooks/*; do
+    [[ -f "$f" && ! -x "$f" ]] || continue
+    bad=$((bad + 1))
+    emit FAIL hooks-executable "$f is not executable (Claude Code skips it)"
+  done
+  [[ $bad -gt 0 ]] || emit OK hooks-executable "all hooks executable"
+}
+
+# settings_commands: every hook command and the statusLine command in the live settings.json
+settings_commands() {
+  jq -r '[(.hooks // {})[][]?.hooks[]?.command, .statusLine.command] | map(select(. != null)) | .[]' "$SETTINGS"
+}
+
+check_hook_targets() {
+  local cmd target bad=0
+
+  while IFS= read -r cmd; do
+    for target in $(printf '%s\n' "$cmd" | grep -oE '(\$HOME|~)/[^ "'"'"';]+'); do
+      target="${target/#\~/$HOME}"
+      target="${target/#\$HOME/$HOME}"
+      [[ ! -e "$target" ]] || continue
+      bad=$((bad + 1))
+      if [[ "$(basename "$target")" == herdr* ]]; then
+        emit WARN hook-targets "$target missing (herdr is optional, the hook skips)"
+      else
+        emit FAIL hook-targets "$target missing"
+      fi
+    done
+  done < <(settings_commands)
+  [[ $bad -gt 0 ]] || emit OK hook-targets "all command targets exist"
+}
+
+check_herdr_failsoft() {
+  local cmd
+
+  cmd="$(jq -r '[(.hooks // {})[][]?.hooks[]?.command | select(contains("herdr-agent-state"))] | first // empty' \
+    "$SETTINGS")"
+  if [[ -z "$cmd" ]]; then
+    emit WARN herdr-failsoft "no herdr SessionStart command in settings.json"
+  elif [[ "$cmd" == *'[ -f'* || "$cmd" == *'|| exit 0'* ]]; then
+    emit OK herdr-failsoft "herdr command exits 0 when the script is missing or fails"
+  else
+    emit WARN herdr-failsoft "herdr command is not fail-soft (a herdr reinstall may have reverted it)"
+  fi
+}
+
+check_settings() {
+  if [[ $JQ_OK -eq 0 ]]; then
+    emit SKIP settings-json "jq missing"
+  elif [[ ! -e "$SETTINGS" ]]; then
+    emit FAIL settings-json "$SETTINGS missing"
+  elif ! jq -e . "$SETTINGS" >/dev/null 2>&1; then
+    emit FAIL settings-json "$SETTINGS does not parse"
+  else
+    emit OK settings-json "parses"
+    check_hook_targets
+    check_herdr_failsoft
+  fi
+}
+
+check_cli_plugins() {
+  local cli="$OPENCODE_DIR/cli.json" plugin bad=0
+
+  if [[ $JQ_OK -eq 0 || ! -e "$cli" ]]; then
+    emit SKIP cli-plugins "no cli.json or jq"
+    return 0
+  fi
+  if ! jsonc_strip <"$cli" | jq -e . >/dev/null 2>&1; then
+    emit WARN cli-plugins "$cli does not parse"
+    return 0
+  fi
+  while IFS= read -r plugin; do
+    case "$plugin" in
+      ./* | ../*) plugin="$OPENCODE_DIR/$plugin" ;;
+      "~/"*) plugin="$HOME/${plugin#\~/}" ;;
+      /*) ;;
+      *) continue ;;
+    esac
+    [[ ! -e "$plugin" ]] || continue
+    bad=$((bad + 1))
+    emit WARN cli-plugins "plugin path $plugin does not resolve"
+  done < <(jsonc_strip <"$cli" | jq -r '(.plugins // [])[] | if type == "array" then .[0] else . end | strings')
+  [[ $bad -gt 0 ]] || emit OK cli-plugins "plugin paths resolve"
+}
+
+check_tools
+check_shared_links
+if want claude; then
+  check_claude_links
+  check_claude_agents
+  check_agent_write_guard
+  check_hooks_executable
+  check_settings
+  check_dangling dangling-claude "$CLAUDE_DIR" "$CLAUDE_DIR/skills" "$CLAUDE_DIR/hooks" "$CLAUDE_DIR/themes" \
+    "$CLAUDE_DIR/agents"
+fi
+if want opencode; then
+  check_opencode_links
+  check_cli_plugins
+  check_dangling dangling-opencode "$OPENCODE_DIR" "$OPENCODE_DIR/skills" "$OPENCODE_DIR/agents" \
+    "$OPENCODE_DIR/rules"
+fi
+check_path
+
+[[ $FAILS -eq 0 ]]

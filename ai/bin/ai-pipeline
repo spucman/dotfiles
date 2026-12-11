@@ -1,0 +1,383 @@
+#!/usr/bin/env bash
+# Pipeline helper for the conductor: init, paths, tasks-lint. See --help.
+set -uo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: ai-pipeline init <feature> | paths <agent> | tasks-lint <feature>
+
+  init <feature>        create .tmp/{reports,plan,tasks/<feature>} (idempotent) and print the state-file values:
+                        feature, base_commit (git rev-parse HEAD; `none` in an empty repo), reports_dir,
+                        plan_dir, tasks_dir
+  paths <agent>         print the report path .tmp/reports/discover-<agent>-YYYY-MM-DD-HHmmss.md (local time);
+                        analyst: research-analyst-YYYY-MM-DD-HHmmss.md
+  tasks-lint <feature>  lint .tmp/tasks/<feature>/tasks.yaml and subtask_NN.yaml against the task-schema rules;
+                        prints OK or FAIL <rule>: <detail> lines. Needs python3 (absent: WARN, exit 0)
+
+Paths are relative to the current directory (run it at the project root). Exit: 0 ok, 1 lint failure or git error,
+2 usage.
+EOF
+}
+
+die_usage() {
+  usage >&2
+  exit 2
+}
+
+# valid_name <name>: kebab-case / lowercase word, so it is safe in a path
+valid_name() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9-]*$ ]]
+}
+
+cmd_init() {
+  local feature="${1:-}" head
+
+  valid_name "$feature" || die_usage
+  mkdir -p .tmp/reports .tmp/plan ".tmp/tasks/$feature" || exit 1
+  head="$(git rev-parse HEAD 2>/dev/null)" || head="none"
+  echo "feature: $feature"
+  echo "base_commit: $head"
+  echo "reports_dir: .tmp/reports"
+  echo "plan_dir: .tmp/plan"
+  echo "tasks_dir: .tmp/tasks/$feature"
+}
+
+cmd_paths() {
+  local agent="${1:-}" prefix
+
+  valid_name "$agent" || die_usage
+  case "$agent" in
+    analyst) prefix="research-analyst" ;;
+    *) prefix="discover-$agent" ;;
+  esac
+  echo ".tmp/reports/$prefix-$(date +%Y-%m-%d-%H%M%S).md"
+}
+
+cmd_tasks_lint() {
+  local feature="${1:-}"
+
+  valid_name "$feature" || die_usage
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "WARN tasks-lint skipped: python3 not installed"
+    exit 0
+  fi
+  python3 -I - ".tmp/tasks/$feature" <<'PY'
+import os
+import re
+import sys
+
+BATCH_MAX = 4
+AGENTS = ("infra", "coder")
+REQUIRED = ("agent", "files", "goal", "criteria")
+BLOCK_SCALAR = re.compile(r"^[|>][+-]?\d*$")
+KEY_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*))?$")
+
+
+class YamlError(Exception):
+    pass
+
+
+def strip_comment(text):
+    """Cut a trailing ` #` comment outside quotes."""
+    quote = None
+    for i, ch in enumerate(text):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#" and (i == 0 or text[i - 1] == " "):
+            return text[:i].rstrip()
+    return text.rstrip()
+
+
+def scalar(text):
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1]
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        return [scalar(p) for p in inner.split(",")] if inner else []
+    return text
+
+
+class Parser:
+    """Restricted YAML subset: block mappings and lists, scalars, inline lists, block scalars."""
+
+    def __init__(self, text):
+        self.lines = text.split("\n")
+        self.pos = 0
+
+    def _skip_blank(self):
+        while self.pos < len(self.lines):
+            stripped = self.lines[self.pos].strip()
+            if stripped and not stripped.startswith("#"):
+                return
+            self.pos += 1
+
+    def _peek(self):
+        self._skip_blank()
+        if self.pos >= len(self.lines):
+            return None
+        line = self.lines[self.pos]
+        return len(line) - len(line.lstrip(" ")), line.strip()
+
+    def parse(self):
+        peeked = self._peek()
+        if peeked is None:
+            return {}
+        result = self._block(peeked[0])
+        left = self._peek()
+        if left is not None:
+            raise YamlError("line %d: unexpected content '%s'" % (self.pos + 1, left[1]))
+        return result
+
+    def _plain(self, indent, text):
+        """Folds more-indented continuation lines into a wrapped plain scalar."""
+        if text[:1] in ("\"", "'", "["):
+            return scalar(text)
+        parts = [text]
+        while True:
+            nxt = self._peek()
+            if nxt is None or nxt[0] <= indent or KEY_LINE.match(strip_comment(nxt[1])) \
+                    or nxt[1].startswith("- "):
+                return scalar(" ".join(parts))
+            parts.append(strip_comment(nxt[1]))
+            self.pos += 1
+
+    def _block(self, indent):
+        return self._list(indent) if self._peek()[1].startswith("- ") or self._peek()[1] == "-" \
+            else self._mapping(indent)
+
+    def _list(self, indent):
+        items = []
+        while True:
+            peeked = self._peek()
+            if peeked is None or peeked[0] != indent or not (peeked[1].startswith("- ") or peeked[1] == "-"):
+                return items
+            rest = peeked[1][1:].strip()
+            if not rest:
+                self.pos += 1
+                items.append(self._block(self._peek()[0]) if self._peek() else None)
+            elif KEY_LINE.match(strip_comment(rest)) and not rest.startswith(("\"", "'", "[")):
+                # mapping item: rewrite the line as the first key of a mapping at the content column
+                col = indent + (len(self.lines[self.pos].rstrip().lstrip(" ")) - len(rest))
+                self.lines[self.pos] = " " * col + rest
+                items.append(self._mapping(col))
+            else:
+                self.pos += 1
+                items.append(self._plain(indent, strip_comment(rest)))
+
+    def _mapping(self, indent):
+        result = {}
+        while True:
+            peeked = self._peek()
+            if peeked is None or peeked[0] != indent:
+                return result
+            match = KEY_LINE.match(strip_comment(peeked[1]))
+            if not match:
+                raise YamlError("line %d: cannot parse '%s'" % (self.pos + 1, peeked[1]))
+            key, rest = match.group(1), (match.group(2) or "")
+            if key in result:
+                raise YamlError("line %d: duplicate key '%s'" % (self.pos + 1, key))
+            self.pos += 1
+            if BLOCK_SCALAR.match(rest):
+                result[key] = self._block_scalar(indent)
+            elif rest:
+                result[key] = self._plain(indent, rest)
+            else:
+                nxt = self._peek()
+                nested = nxt is not None and (
+                    nxt[0] > indent or (nxt[0] == indent and nxt[1].startswith("- ")))
+                result[key] = self._block(nxt[0]) if nested else None
+
+    def _block_scalar(self, indent):
+        out = []
+        while self.pos < len(self.lines):
+            line = self.lines[self.pos]
+            if line.strip() and len(line) - len(line.lstrip(" ")) <= indent:
+                break
+            out.append(line.strip())
+            self.pos += 1
+        return "\n".join(out).strip()
+
+
+def load(path):
+    with open(path, encoding="utf-8") as handle:
+        return Parser(handle.read()).parse()
+
+
+def quoted_plan_ref(path):
+    """True when no plan_ref line, or its value starts with a quote."""
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith("plan_ref:"):
+                value = line[len("plan_ref:"):].strip()
+                return value[:1] in ("\"", "'")
+    return True
+
+
+def find_cycle(deps):
+    """Returns one cycle as a list of ids, or None."""
+    state = {}
+
+    def visit(node, path):
+        state[node] = 1
+        for dep in deps.get(node, []):
+            if state.get(dep) == 1:
+                return path[path.index(dep):] + [dep] if dep in path else [dep, node, dep]
+            if dep in deps and state.get(dep) is None:
+                found = visit(dep, path + [dep])
+                if found:
+                    return found
+        state[node] = 2
+        return None
+
+    for node in sorted(deps):
+        if state.get(node) is None:
+            found = visit(node, [node])
+            if found:
+                return found
+    return None
+
+
+def collect_tasks(data, fails):
+    """Returns [(batch_no, task dict)] from the parsed tasks.yaml."""
+    out = []
+    batches = data.get("batches") if isinstance(data, dict) else None
+    if not isinstance(batches, list) or not batches:
+        fails.append(("tasks-file", "tasks.yaml has no batches list"))
+        return out
+    for batch in batches:
+        tasks = batch.get("tasks") if isinstance(batch, dict) else None
+        number = str(batch.get("batch")) if isinstance(batch, dict) else "?"
+        if not isinstance(tasks, list):
+            fails.append(("tasks-file", "batch %s has no tasks list" % number))
+            continue
+        if len(tasks) > BATCH_MAX:
+            fails.append(("batch-size", "batch %s has %d tasks (max %d)" % (number, len(tasks), BATCH_MAX)))
+        for task in tasks:
+            if isinstance(task, dict) and task.get("id") is not None:
+                out.append((number, task))
+            else:
+                fails.append(("tasks-file", "batch %s has a task without id" % number))
+    return out
+
+
+def lint_graph(tasks, fails):
+    batch_of, deps = {}, {}
+    for number, task in tasks:
+        tid = str(task["id"])
+        if tid in batch_of:
+            fails.append(("tasks-file", "duplicate task id %s" % tid))
+        batch_of[tid] = number
+        dep = task.get("depends_on") or []
+        deps[tid] = [str(d) for d in dep] if isinstance(dep, list) else [str(dep)]
+        if task.get("agent") not in AGENTS:
+            fails.append(("tasks-file", "task %s agent '%s' is not one of %s" % (
+                tid, task.get("agent"), "|".join(AGENTS))))
+    for tid, dep_list in sorted(deps.items()):
+        for dep in dep_list:
+            if dep not in batch_of:
+                fails.append(("dep-unknown", "task %s depends on unknown task %s" % (tid, dep)))
+            elif batch_of[dep].isdigit() and batch_of[tid].isdigit() and int(batch_of[dep]) >= int(batch_of[tid]):
+                fails.append(("dep-order", "task %s (batch %s) depends on %s (batch %s)" % (
+                    tid, batch_of[tid], dep, batch_of[dep])))
+    cycle = find_cycle(deps)
+    if cycle:
+        fails.append(("cycle", " -> ".join(cycle)))
+    return batch_of
+
+
+def lint_subtask(tid, path, fails):
+    """Returns the subtask's files list."""
+    try:
+        data = load(path)
+    except (YamlError, OSError, UnicodeDecodeError) as err:
+        fails.append(("parse", "%s: %s" % (os.path.basename(path), err)))
+        return []
+    name = os.path.basename(path)
+    if not isinstance(data, dict):
+        fails.append(("parse", "%s is not a mapping" % name))
+        return []
+    for key in REQUIRED:
+        if not data.get(key):
+            fails.append(("subtask-field", "%s lacks '%s'" % (name, key)))
+    if data.get("agent") and data.get("agent") not in AGENTS:
+        fails.append(("subtask-agent", "%s agent '%s' is not one of %s" % (name, data["agent"], "|".join(AGENTS))))
+    if "status" in data:
+        fails.append(("subtask-status", "%s has a status key (subtask files are immutable)" % name))
+    if "plan_ref" in data and not quoted_plan_ref(path):
+        fails.append(("plan-ref-quote", "%s plan_ref must be quoted" % name))
+    files = data.get("files")
+    return [str(f) for f in files] if isinstance(files, list) else []
+
+
+def lint_shared_files(tasks, files_of, fails):
+    owners = {}
+    for number, task in tasks:
+        for path in files_of.get(str(task["id"]), []):
+            owners.setdefault((number, path), []).append(str(task["id"]))
+    for (number, path), ids in sorted(owners.items()):
+        if len(ids) > 1:
+            fails.append(("shared-file", "batch %s: %s listed by tasks %s" % (number, path, ", ".join(ids))))
+
+
+def main(task_dir):
+    fails = []
+    tasks_path = os.path.join(task_dir, "tasks.yaml")
+    if not os.path.isfile(tasks_path):
+        print("FAIL tasks-file: %s not found" % tasks_path)
+        return 1
+    try:
+        tasks = collect_tasks(load(tasks_path), fails)
+    except (YamlError, OSError, UnicodeDecodeError) as err:
+        print("FAIL parse: tasks.yaml: %s" % err)
+        return 1
+    batch_of = lint_graph(tasks, fails)
+    on_disk = {}
+    for entry in sorted(os.listdir(task_dir)):
+        match = re.match(r"^subtask_(\d+)\.yaml$", entry)
+        if match:
+            on_disk[match.group(1)] = os.path.join(task_dir, entry)
+    files_of = {}
+    for tid in sorted(batch_of):
+        if tid in on_disk:
+            files_of[tid] = lint_subtask(tid, on_disk[tid], fails)
+        else:
+            fails.append(("missing-subtask", "task %s has no subtask_%s.yaml" % (tid, tid)))
+    for tid in sorted(set(on_disk) - set(batch_of)):
+        fails.append(("orphan-subtask", "subtask_%s.yaml has no task in tasks.yaml" % tid))
+    lint_shared_files(tasks, files_of, fails)
+    if not fails:
+        print("OK")
+        return 0
+    for rule, detail in fails:
+        print("FAIL %s: %s" % (rule, detail))
+    return 1
+
+
+sys.exit(main(sys.argv[1]))
+PY
+}
+
+[[ $# -ge 1 ]] || die_usage
+case "$1" in
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  init)
+    [[ $# -eq 2 ]] || die_usage
+    cmd_init "$2"
+    ;;
+  paths)
+    [[ $# -eq 2 ]] || die_usage
+    cmd_paths "$2"
+    ;;
+  tasks-lint)
+    [[ $# -eq 2 ]] || die_usage
+    cmd_tasks_lint "$2"
+    ;;
+  *) die_usage ;;
+esac

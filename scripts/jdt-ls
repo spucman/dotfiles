@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+JDTLS_HOME="${JDTLS_HOME:-$HOME/.local/share/jdtls}"
+SESSIONS_DIR="${JDTLS_WORKSPACE:-$HOME/.cache/jdtls}/sessions"
+# One -data dir per Claude Code session: PPID is the claude process that spawned this LSP.
+# The id becomes a directory name that cleanup removes with rm -rf, so it must be a plain name.
+SESSION_ID="${CLAUDE_SESSION_ID:-$PPID}"
+if [[ ! "$SESSION_ID" =~ ^[A-Za-z0-9._+-]+$ || "$SESSION_ID" == "." || "$SESSION_ID" == ".." ]]; then
+  echo "jdtls: refusing CLAUDE_SESSION_ID '$SESSION_ID' (allowed: letters, digits, . _ + -)" >&2
+  exit 1
+fi
+WORKSPACE_DIR="$SESSIONS_DIR/$SESSION_ID"
+
+# Java resolution precedence (highest first):
+#   1. JDTLS_JAVA_HOME  - explicit override for this wrapper only. This exists because
+#      this jdtls install's OSGi bundles require osgi.ee=JavaSE,version=25 to boot; a
+#      project's JAVA_HOME/.sdkmanrc may legitimately pin an older JDK (e.g. 21) for the
+#      project itself, so users need a way to pin a compatible JDK for jdtls specifically
+#      without changing their project's Java version.
+#   2. JAVA_HOME        - existing behavior, unchanged.
+#   3. .sdkmanrc         - SDKMAN per-project pinned version file, searched upward from
+#      JDTLS_PROJECT_DIR (default: $PWD) up to and including $HOME.
+#   4. command -v java  - existing fallback, unchanged.
+if [[ -n "${JDTLS_JAVA_HOME:-}" && -x "$JDTLS_JAVA_HOME/bin/java" ]]; then
+  JAVA="$JDTLS_JAVA_HOME/bin/java"
+elif [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" ]]; then
+  JAVA="$JAVA_HOME/bin/java"
+else
+  JAVA=""
+  SDKMAN_DIR="${SDKMAN_DIR:-$HOME/.sdkman}"
+  SEARCH_DIR="${JDTLS_PROJECT_DIR:-$PWD}"
+
+  while true; do
+    if [[ -f "$SEARCH_DIR/.sdkmanrc" ]]; then
+      SDKMANRC_JAVA_VERSION="$(sed -n 's/^[[:space:]]*java[[:space:]]*=[[:space:]]*//p' "$SEARCH_DIR/.sdkmanrc" | head -n1)"
+      SDKMANRC_JAVA_VERSION="${SDKMANRC_JAVA_VERSION%%#*}"
+      SDKMANRC_JAVA_VERSION="$(echo "$SDKMANRC_JAVA_VERSION" | xargs || true)"
+
+      if [[ -n "$SDKMANRC_JAVA_VERSION" && ! "$SDKMANRC_JAVA_VERSION" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+        echo "jdtls: .sdkmanrc at $SEARCH_DIR/.sdkmanrc has an invalid java= value" \
+          "'$SDKMANRC_JAVA_VERSION' (allowed: letters, digits, . _ + -), falling back" >&2
+      elif [[ -n "$SDKMANRC_JAVA_VERSION" ]]; then
+        SDKMAN_JAVA_CANDIDATE="$SDKMAN_DIR/candidates/java/$SDKMANRC_JAVA_VERSION/bin/java"
+        if [[ -x "$SDKMAN_JAVA_CANDIDATE" ]]; then
+          JAVA="$SDKMAN_JAVA_CANDIDATE"
+        else
+          echo "jdtls: .sdkmanrc found at $SEARCH_DIR/.sdkmanrc but pinned Java candidate" \
+            "$SDKMANRC_JAVA_VERSION not installed via SDKMAN, falling back" >&2
+        fi
+      else
+        echo "jdtls: .sdkmanrc found at $SEARCH_DIR/.sdkmanrc but no java= line present," \
+          "falling back" >&2
+      fi
+      break
+    fi
+
+    if [[ "$SEARCH_DIR" == "$HOME" || "$SEARCH_DIR" == "/" ]]; then
+      break
+    fi
+    SEARCH_DIR="$(dirname "$SEARCH_DIR")"
+  done
+
+  if [[ -z "$JAVA" ]]; then
+    JAVA="$(command -v java || true)"
+    if [[ -z "$JAVA" ]]; then
+      echo "jdtls: java not found (set JDTLS_JAVA_HOME or JAVA_HOME, pin it in .sdkmanrc, or put java on PATH)" >&2
+      exit 1
+    fi
+  fi
+fi
+
+LAUNCHER=""
+if [[ -d "$JDTLS_HOME/plugins" ]]; then
+  LAUNCHER="$(find "$JDTLS_HOME/plugins" -maxdepth 1 \
+    -name 'org.eclipse.equinox.launcher_*.jar' -print -quit)"
+fi
+
+if [[ -z "$LAUNCHER" ]]; then
+  echo "JDT LS launcher JAR was not found under: $JDTLS_HOME/plugins" >&2
+  exit 1
+fi
+
+# Same mapping as os_arch in ai/lib/portable.sh, inlined: this script runs through a symlink in
+# ~/.local/bin and must not depend on locating the repo checkout.
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64) CONFIG_NAME="config_mac_arm" ;;
+  Darwin-x86_64) CONFIG_NAME="config_mac" ;;
+  Linux-x86_64) CONFIG_NAME="config_linux" ;;
+  Linux-aarch64) CONFIG_NAME="config_linux_arm" ;;
+  *)
+    echo "jdtls: unsupported platform: $(uname -s) $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+CONFIG_DIR="$JDTLS_HOME/$CONFIG_NAME"
+
+if [[ ! -d "$CONFIG_DIR" ]]; then
+  echo "jdtls: configuration dir not found: $CONFIG_DIR (JDTLS_HOME=$JDTLS_HOME)" >&2
+  exit 1
+fi
+
+mkdir -p "$SESSIONS_DIR"
+
+# Remove session dirs left behind by dead processes (numeric name = PID of the owning claude).
+for stale_dir in "$SESSIONS_DIR"/*/; do
+  [[ -d "$stale_dir" ]] || continue
+  stale_name="$(basename "$stale_dir")"
+  if [[ "$stale_name" =~ ^[0-9]+$ ]] && ! kill -0 "$stale_name" 2>/dev/null; then
+    rm -rf "$stale_dir"
+  fi
+done
+
+mkdir -p "$WORKSPACE_DIR"
+
+cleanup() {
+  rm -rf "$WORKSPACE_DIR"
+}
+
+forward_signal() {
+  kill -TERM "$JAVA_PID" 2>/dev/null || true
+}
+
+trap cleanup EXIT
+trap forward_signal TERM INT
+
+# "<&0" is required: a background job in a non-interactive shell otherwise gets stdin from /dev/null,
+# which would break LSP over stdio.
+"$JAVA" \
+  -Declipse.application=org.eclipse.jdt.ls.core.id1 \
+  -Dosgi.bundles.defaultStartLevel=4 \
+  -Declipse.product=org.eclipse.jdt.ls.core.product \
+  -Dlog.protocol=true \
+  -Dlog.level=ERROR \
+  -Xms256m \
+  -Xmx3G \
+  --add-modules=ALL-SYSTEM \
+  --add-opens java.base/java.util=ALL-UNNAMED \
+  --add-opens java.base/java.lang=ALL-UNNAMED \
+  -jar "$LAUNCHER" \
+  -configuration "$CONFIG_DIR" \
+  -data "$WORKSPACE_DIR" <&0 &
+JAVA_PID=$!
+
+rc=0
+wait "$JAVA_PID" || rc=$?
+# A trapped signal interrupts the first wait while java is still shutting down; wait for it to exit.
+while kill -0 "$JAVA_PID" 2>/dev/null; do
+  wait "$JAVA_PID" || rc=$?
+done
+exit "$rc"

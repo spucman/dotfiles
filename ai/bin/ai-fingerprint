@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Prints project facts (languages, stacks, build/lint/CI/IaC files, test dirs, convention files). See --help.
+set -uo pipefail
+
+# resolve our own symlink (installed as ~/.local/bin/ai-fingerprint) to find the sibling ai-stack
+src="${BASH_SOURCE[0]}"
+while [[ -L "$src" ]]; do
+  link="$(readlink "$src")"
+  case "$link" in
+    /*) src="$link" ;;
+    *) src="$(dirname "$src")/$link" ;;
+  esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$src")" && pwd -P)"
+
+usage() {
+  cat <<'EOF'
+usage: ai-fingerprint [path]
+
+Prints the facts scout needs about a project, as plain text with stable `## ` headings:
+  ## Languages               code files by language, most files first (top 10)
+  ## Stacks                  stacks from `ai-stack` (jvm, node, go, rust) with their nearest build file
+  ## Build and lint files    pom.xml, build.gradle*, package.json, go.mod, Cargo.toml, Makefile, .editorconfig,
+                             linter and formatter configs, requirements files, ...
+  ## CI and infrastructure   .github/workflows, Jenkinsfile, .gitlab-ci.yml, Dockerfile, compose, *.tf, Chart.yaml, ...
+  ## Test directories        test, tests, __tests__, spec, e2e, ... (shallowest first)
+  ## Convention files        AGENTS.md, CLAUDE.md, REVIEW.md, CODING-STANDARDS.md, CONTRIBUTING*, commitlint
+                             config, .gitmessage, agent_docs/
+
+[path] is the project directory (default: the current directory). Files come from `git ls-files` (tracked plus
+untracked, not ignored); outside git, from `find` without .git, node_modules, target, build, dist and .venv.
+Paths are relative to [path], shallowest first; long lists are cut with a `(+N more)` line.
+Exit: 0 ok, 2 usage or unknown path.
+EOF
+}
+
+TARGET="."
+case "${1:-}" in
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  -*)
+    usage >&2
+    exit 2
+    ;;
+  "") ;;
+  *) TARGET="$1" ;;
+esac
+[[ $# -le 1 ]] || {
+  usage >&2
+  exit 2
+}
+cd -P "$TARGET" 2>/dev/null || {
+  echo "ai-fingerprint: no such directory: $TARGET" >&2
+  exit 2
+}
+
+# list_files: one repo-relative path per line
+list_files() {
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -c core.quotepath=off ls-files --cached --others --exclude-standard
+  else
+    find . \( -name .git -o -name node_modules -o -name target -o -name build -o -name dist -o -name .venv \) -prune \
+      -o -type f -print | sed 's|^\./||'
+  fi
+}
+
+# classify: stdin paths -> tagged lines "<tag> TAB <value>"; tags L language count, S build file (uncapped, for
+# ai-stack), B build/lint, I CI/infra, T test dir, C convention file; B/I/T/C shallowest first and capped
+# shellcheck disable=SC2016  # awk program, not shell
+CLASSIFY='
+function emit(tag, cap,    d, i, n) {
+  n = 0
+  for (d = 0; d <= maxdepth; d++) {
+    for (i = 1; i <= cnt[tag]; i++) {
+      if (dep[tag, i] != d) continue
+      n++
+      if (n <= cap) print tag "\t" val[tag, i]
+    }
+  }
+  if (n > cap) print tag "\t(+" (n - cap) " more)"
+}
+function add(tag, path, depth) {
+  cnt[tag]++
+  val[tag, cnt[tag]] = path
+  dep[tag, cnt[tag]] = depth
+}
+BEGIN {
+  FS = "/"
+  split("java:java kt:kotlin kts:kotlin groovy:groovy ts:typescript tsx:typescript js:javascript jsx:javascript " \
+    "mjs:javascript cjs:javascript go:go rs:rust py:python rb:ruby sh:shell bash:shell zsh:shell cs:csharp " \
+    "c:c h:c cpp:c++ cc:c++ php:php swift:swift scala:scala sql:sql tf:terraform lua:lua vim:vimscript", pairs, " ")
+  for (i in pairs) {
+    split(pairs[i], kv, ":")
+    lang[kv[1]] = kv[2]
+  }
+  split("test tests __tests__ spec specs e2e it integration-test integration-tests", tn, " ")
+  for (i in tn) testname[tn[i]] = 1
+}
+{
+  p = $0
+  if (p == "") next
+  n = NF
+  b = $n
+  depth = n - 1
+  if (depth > maxdepth) maxdepth = depth
+  if (n > 1 && $1 == "agent_docs") agentdocs = 1
+
+  ext = ""
+  if (b ~ /^[^.].*\.[A-Za-z0-9]+$/ || b ~ /^\..+\.[A-Za-z0-9]+$/) {
+    ext = b
+    sub(/^.*\./, "", ext)
+    if (ext in lang) langcount[lang[ext]]++
+  }
+
+  if (b ~ /^(pom\.xml|build\.gradle(\.kts)?|settings\.gradle(\.kts)?|gradlew|package\.json|go\.mod|Cargo\.toml)$/ ||
+      b ~ /^(Makefile|makefile|pyproject\.toml|setup\.py|setup\.cfg|requirements.*\.txt|requirements\.in)$/ ||
+      b ~ /^(tsconfig.*\.json|\.editorconfig|\.eslintrc.*|eslint\.config\..*|\.prettierrc.*|prettier\.config\..*)$/ ||
+      b ~ /^(checkstyle.*\.xml|\.golangci\.ya?ml|ruff\.toml|\.ruff\.toml|\.flake8|mypy\.ini|tox\.ini|biome\.json)$/ ||
+      b ~ /^(\.pre-commit-config\.yaml|\.shellcheckrc|spotbugs.*\.xml|pmd.*\.xml)$/) {
+    add("B", p, depth)
+    add("S", p, depth)
+  }
+  if (p ~ /(^|\/)\.github\/workflows\/[^\/]+$/ || b ~ /^(Jenkinsfile|\.gitlab-ci\.yml|azure-pipelines\.yml)$/ ||
+      b ~ /^(bitbucket-pipelines\.yml|Dockerfile.*|docker-compose.*\.ya?ml|compose.*\.ya?ml|helmfile\.ya?ml)$/ ||
+      b ~ /^(Chart\.yaml|kustomization\.ya?ml|.*\.tf)$/ || p ~ /(^|\/)\.circleci\/config\.yml$/) {
+    add("I", p, depth)
+  }
+  if (b ~ /^(AGENTS|CLAUDE|REVIEW|CODING-STANDARDS)\.md$/ || b ~ /^CONTRIBUTING/ || b ~ /^commitlint\.config\./ ||
+      b ~ /^\.commitlintrc/ || b == ".gitmessage") {
+    add("C", p, depth)
+  }
+  # test dirs: every ancestor path ending in a test dir name, once
+  prefix = ""
+  for (i = 1; i < n; i++) {
+    prefix = (i == 1) ? $i : prefix "/" $i
+    if (($i in testname) && !(prefix in seen)) {
+      seen[prefix] = 1
+      add("T", prefix, i - 1)
+    }
+  }
+}
+END {
+  if (agentdocs) add("C", "agent_docs/", 0)
+  for (k = 0; k < 10; k++) {
+    best = ""
+    for (l in langcount) {
+      if (best == "" || langcount[l] > langcount[best] || (langcount[l] == langcount[best] && l < best)) best = l
+    }
+    if (best == "") break
+    print "L\t" langcount[best] " " best
+    delete langcount[best]
+  }
+  emit("S", 100000)
+  emit("B", 25)
+  emit("I", 25)
+  emit("T", 15)
+  emit("C", 20)
+}
+'
+
+# section <heading> <tag> <empty text>: prints the heading and the lines of FACTS tagged <tag>
+section() {
+  local line found=0
+
+  echo "## $1"
+  while IFS= read -r line; do
+    case "$line" in
+      "$2"$'\t'*)
+        echo "${line#*$'\t'}"
+        found=1
+        ;;
+    esac
+  done <<<"$FACTS"
+  [[ $found -eq 1 ]] || echo "$3"
+  echo
+}
+
+FACTS="$(list_files | awk "$CLASSIFY")"
+
+section "Languages" L "none detected"
+
+echo "## Stacks"
+BUILDS=""
+while IFS= read -r line; do
+  case "$line" in
+    S$'\t'*) BUILDS="$BUILDS${line#*$'\t'}
+" ;;
+  esac
+done <<<"$FACTS"
+if [[ -x "$SCRIPT_DIR/ai-stack" && -n "$BUILDS" ]]; then
+  printf '%s' "$BUILDS" | "$SCRIPT_DIR/ai-stack" 2>&1
+else
+  echo "none"
+fi
+echo
+
+section "Build and lint files" B "none found"
+section "CI and infrastructure" I "none found"
+section "Test directories" T "none found"
+section "Convention files" C "none found"

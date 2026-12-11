@@ -1,0 +1,6 @@
+flask>=3.0,<4
+gunicorn>=22.0
+requests>=2.32,<3
+python-dateutil>=2.9
+PyYAML==6.0.1
+pyyaml>=6.0
