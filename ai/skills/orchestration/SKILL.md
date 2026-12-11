@@ -111,6 +111,8 @@ The architect reads the reports directly and produces a plan in `.tmp/plan/` wit
 - Max 2 research rounds. Track the counter in session context and, in Tier 3, as `plan_research_rounds` in `.tmp/pipeline-state.yaml`, written right after each round completes (not only at gates). The PLAN route has no state file: session context only.
 - On the LAST architect dispatch (round count == 2) append: "No further research is possible: write the plan now, mark undecidable facts `unverified`." If it still returns `NEEDS_CONTEXT`, surface the open questions to the user.
 
+**Plan revisions:** do not re-dispatch the architect to revise an existing plan. The conductor edits the plan file itself (grill decisions, review findings, corrections; log under `## Decisions`). Re-dispatch the architect only for a new plan or when the chosen approach changes (see Plan Revisions in conductor.md).
+
 Present the plan to the user. **Gate: ASK for approval before proceeding to DIVIDE.**
 
 After the architect finishes, always offer the full post-plan menu (see Post-Plan Flow in conductor.md — includes `[g] Grill it`, `[i] Implement`, `[skip]`).

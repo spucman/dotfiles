@@ -262,7 +262,7 @@ Gathers everything the Scout can't: third-party documentation, best practices, a
 ---
 
 ### 🏛️ Architect — Planning Agent
-**File:** `agents/architect.md` | **Mode:** Subagent | **Model:** Opus 5.5 (`high`) | writes `.tmp/plan/` only
+**File:** `agents/architect.md` | **Mode:** Subagent | **Model:** Opus 5.5 (`medium`) | writes `.tmp/plan/` only
 
 Transforms research context into detailed, actionable implementation plans.
 
@@ -709,7 +709,7 @@ Each agent's `permissions` list is appended **after** the global list in `openco
 
 | Agent | Model |
 |-------|-------|
-| architect | `claude-agent/opus#high` |
+| architect | `claude-agent/opus#medium` |
 | reviewer | `claude-agent/sonnet#high` |
 | conductor, analyst, coder, infra | `claude-agent/sonnet#medium` |
 | scout, dispatcher, deployer, documenter | `claude-agent/haiku#high` |

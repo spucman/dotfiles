@@ -35,7 +35,7 @@ Actions: `edit` (edit/write/patch), `shell`, `subagent`, `read`, `webfetch`, `we
 ### Model Assignment (`claude-agent/opus|sonnet|haiku` = aliases, now Opus/Sonnet/Haiku 5.5; no pinned IDs)
 | Model | Agents | Rationale |
 |-------|--------|-----------|
-| `claude-agent/opus#high` | architect | Deep planning |
+| `claude-agent/opus#medium` | architect | Deep planning |
 | `claude-agent/sonnet#high` | reviewer | Thorough review |
 | `claude-agent/sonnet#medium` | conductor, analyst, coder, infra | Orchestration, research, implementation |
 | `claude-agent/haiku#high` | scout, dispatcher, deployer, documenter | Search, task YAML, git/PR mechanics, doc updates |

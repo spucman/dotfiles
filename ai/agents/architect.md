@@ -4,7 +4,7 @@ description: >
   design a solution, evaluate trade-offs between approaches, or create a detailed
   implementation plan before coding begins. Produces plan documents in .tmp/plan/.
 mode: subagent
-model: claude-agent/opus#high
+model: claude-agent/opus#medium
 permissions:
   - { action: edit, resource: "*", effect: deny }
   - { action: edit, resource: "*.tmp/plan/*", effect: allow }
@@ -191,6 +191,7 @@ If the conductor says no further research is possible, do NOT return `NEEDS_CONT
 - Do NOT create plans without exact file paths
 - Do NOT assume the implementer knows the project — be explicit
 - Do NOT write plans longer than necessary — concise beats comprehensive
+- You are dispatched only for NEW plans or a re-plan with a changed approach. Small revisions of an existing plan (grill decisions, review findings, corrections) are done by the conductor, not by you
 
 ## Return Format
 
